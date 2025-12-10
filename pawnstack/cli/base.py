@@ -85,7 +85,7 @@ class BaseCLI(ABC):
 
     def log_info(self, message: str):
         """정보 로그"""
-        pawn.console.log(f"ℹ️  {message}")
+        pawn.console.log(f"{message}")
 
     def log_success(self, message: str):
         """성공 로그"""
