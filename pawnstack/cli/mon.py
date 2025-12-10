@@ -14,6 +14,7 @@ from pawnstack.config.global_config import pawn
 from pawnstack.monitoring.blockchain_monitor import BlockchainMonitor
 from pawnstack.monitoring.ssh_monitor import SSHMonitor
 from pawnstack.monitoring.system_monitor import SystemMonitor
+from pawnstack.http.utils import append_http
 
 # 모듈 메타데이터
 __description__ = "통합 모니터링 도구 (시스템, SSH, Wallet)"
@@ -204,7 +205,9 @@ class MonCLI(AsyncBaseCLI):
     
     async def run_wallet_monitoring(self) -> int:
         """Wallet 모니터링"""
-        endpoint_url = getattr(self.args, 'endpoint_url', None)
+        endpoint_url = append_http(getattr(self.args, 'endpoint_url', None))
+        
+        
         
         if not endpoint_url:
             self.log_error("엔드포인트 URL이 필요합니다 (--url 또는 --endpoint-url)")
