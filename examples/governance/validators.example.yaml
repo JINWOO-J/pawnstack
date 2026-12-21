@@ -1,0 +1,10 @@
+# pawns gov 가 읽는 밸리데이터 키 목록 예시.
+# 실제 파일은 저장소 밖(기본 ~/.pawnstack/validators.yaml)에 두고 `chmod 600` 하세요.
+# private_key 는 반드시 따옴표로 감싸세요.
+validators:
+  - name: validator1
+    private_key: "<64자리 hex private key>"
+    address: hx0000000000000000000000000000000000000000   # 선택: 적으면 키와 일치하는지 확인
+    prep: ICON Foundation   # 선택(권장): 이 키가 소유자여야 하는 P-Rep 이름. 체인 정보와 다르면 투표하지 않음
+  - name: validator2
+    private_key: "<64자리 hex private key>"
