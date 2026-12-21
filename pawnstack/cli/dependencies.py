@@ -41,6 +41,11 @@ class DependencyChecker:
                 version_check='__version__',
                 import_error_hint='타원곡선 암호화 및 서명 기능에 필요합니다'
             ),
+            DependencyInfo(
+                module_name='InquirerPy',
+                package_name='inquirerpy',
+                import_error_hint='지갑 명령의 대화형 선택·입력 화면에 필요합니다'
+            ),
         ],
         'aws': [
             DependencyInfo(

@@ -4,12 +4,17 @@ PawnStack CLI 기본 클래스
 모든 CLI 명령어의 기본 클래스 및 공통 기능
 """
 
+import os
+import sys
 import time
+import getpass
 import asyncio
+from pathlib import Path
 from abc import ABC, abstractmethod
 from typing import Optional, Dict, Any, List
 from argparse import ArgumentParser, Namespace
 
+from pawnstack.blockchain.wallet import IconWallet, WalletError, load_wallet_key
 from pawnstack.config.global_config import pawn
 from pawnstack.cli.banner import print_completion_banner, print_error_banner
 from pawnstack.cli.dependencies import DependencyChecker
@@ -292,6 +297,7 @@ class BlockchainBaseCLI(AsyncBaseCLI):
     """블록체인 관련 CLI 명령어 기본 클래스"""
 
     REQUIRED_EXTRAS = ['blockchain']
+    KEYSTORE_PASSWORD_ENV = 'KEYSTORE_PASSWORD'
 
     def __init__(self, args: Optional[Namespace] = None):
         super().__init__(args)
@@ -309,6 +315,7 @@ class BlockchainBaseCLI(AsyncBaseCLI):
                 'nid': '0x3'
             }
         }
+        self.wallet: Optional[IconWallet] = None
 
     def get_common_blockchain_arguments(self, parser: ArgumentParser):
         """블록체인 공통 인수 추가"""
@@ -397,6 +404,33 @@ class BlockchainBaseCLI(AsyncBaseCLI):
             self.log_error(f"키스토어 파일 검증 중 오류 발생: {e}")
             return False
 
+    def get_keystore_password(self, confirm: bool = False) -> Optional[str]:
+        """--password > 환경변수 KEYSTORE_PASSWORD > 터미널 입력 순으로 비밀번호를 얻는다."""
+        password = getattr(self.args, 'password', None) or os.environ.get(self.KEYSTORE_PASSWORD_ENV)
+        if password:
+            return password
+        if not sys.stdin.isatty():
+            return None
+        password = getpass.getpass('Keystore password: ')
+        if confirm and password != getpass.getpass('Confirm password: '):
+            raise WalletError("비밀번호가 일치하지 않습니다")
+        return password
+
+    def load_wallet(self) -> bool:
+        """--keystore가 주어지면 복호화해 self.wallet에 담는다."""
+        keystore = getattr(self.args, 'keystore', None)
+        if not keystore:
+            return True
+
+        try:
+            self.wallet = load_wallet_key(Path(keystore), self.get_keystore_password())
+        except WalletError as e:
+            self.log_error(str(e))
+            return False
+
+        self.log_success(f"지갑 로드 완료: {self.wallet.address}")
+        return True
+
     def check_dependencies(self) -> bool:
         """블록체인 의존성 검사"""
         return DependencyChecker.check_dependencies(self.REQUIRED_EXTRAS)
@@ -407,6 +441,9 @@ class BlockchainBaseCLI(AsyncBaseCLI):
             return 1
 
         if not self.validate_keystore():
+            return 1
+
+        if not self.load_wallet():
             return 1
 
         return await super().run_async()
