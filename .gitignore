@@ -171,3 +171,10 @@ DEBUG_ARGS
 .rules
 .zed/
 QWEN.md
+
+# 평문 private key가 들어가는 밸리데이터 목록 (pawns gov)
+validators.yaml
+# wallet create 기본 저장 이름의 키스토어, 이름을 바꾼 밸리데이터 키 목록
+hx*_*.json
+*validators*.yaml
+!examples/governance/validators.example.yaml
