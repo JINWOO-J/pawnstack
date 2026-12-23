@@ -1,6 +1,7 @@
 wallet_states.json
 # temp directory for testing
 last_blockheight.txt
+.last_blockheight
 last_slack_blockheight.txt
 config.ini
 http_config.ini
