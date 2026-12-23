@@ -9,9 +9,10 @@ from pawnstack.blockchain.icon_rpc import IconRpcClient
 GOVERNANCE_ADDRESS = "cx0000000000000000000000000000000000000001"
 VOTE_VALUES = {"agree": "0x1", "disagree": "0x0"}
 PROPOSAL_STATUS_VOTING = 0
+PROPOSAL_STATUS_APPROVED = 4
 # 메인넷 governance는 getProposals size가 10을 넘으면 "Invalid size parameter"로 거부한다.
 MAX_PROPOSAL_PAGE_SIZE = 10
-# 0x0(Voting)·0x1(Applied)는 메인넷 응답으로 확인함. 나머지는 ICON governance 정의 기준.
+# 0x0(Voting)·0x1(Applied)·0x4(Approved)는 메인넷 응답으로 확인함. 나머지는 ICON governance 정의 기준.
 PROPOSAL_STATUS_LABELS = {
     0: "Voting",
     1: "Applied",
@@ -58,9 +59,13 @@ class Proposal:
     def status_label(self) -> str:
         return PROPOSAL_STATUS_LABELS.get(self.status, hex(self.status))
 
+    def accepts_votes(self, height: int) -> bool:
+        # 가결 요건을 채우면 바로 Approved가 되지만, governance는 종료 블록까지 남은 표를 계속 받는다.
+        return self.status in (PROPOSAL_STATUS_VOTING, PROPOSAL_STATUS_APPROVED) and height <= self.end_block
+
     @property
-    def is_voting(self) -> bool:
-        return self.status == PROPOSAL_STATUS_VOTING
+    def is_approved(self) -> bool:
+        return self.status == PROPOSAL_STATUS_APPROVED
 
     def vote_count(self, kind: str) -> int:
         # getProposals 응답에는 count가, getProposal 응답에는 투표자 list만 있다.
@@ -89,9 +94,13 @@ async def get_proposals(client: IconRpcClient, size: int) -> List[Proposal]:
     return [Proposal.from_result(item) for item in result.get("proposals", [])]
 
 
-async def get_voting_proposals(client: IconRpcClient, size: int) -> List[Proposal]:
+async def get_voting_proposals(client: IconRpcClient, size: int, height: int) -> List[Proposal]:
     # getProposals의 status 파라미터는 메인넷에서 무시된다(모든 상태가 돌아옴). 그래서 직접 거른다.
-    return [proposal for proposal in await get_proposals(client, size) if proposal.is_voting]
+    return [proposal for proposal in await get_proposals(client, size) if proposal.accepts_votes(height)]
+
+
+async def get_approved_proposals(client: IconRpcClient, size: int) -> List[Proposal]:
+    return [proposal for proposal in await get_proposals(client, size) if proposal.is_approved]
 
 
 async def get_proposal(client: IconRpcClient, proposal_id: str) -> Proposal:

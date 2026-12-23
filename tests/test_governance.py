@@ -127,9 +127,10 @@ class TestValidatorsFile(unittest.TestCase):
             load_validators(Path(self.tmp.name) / "none.yaml")
 
 
-def make_proposal(no_vote: List[str], agree: List[str] = (), status: str = "0x0") -> Proposal:
+def make_proposal(no_vote: List[str], agree: List[str] = (), status: str = "0x0",
+                  end_block: str = "0x64") -> Proposal:
     return Proposal.from_result({
-        "id": PROPOSAL_ID, "status": status, "proposerName": "P", "startBlockHeight": "0x1", "endBlockHeight": "0x64",
+        "id": PROPOSAL_ID, "status": status, "proposerName": "P", "startBlockHeight": "0x1", "endBlockHeight": end_block,
         "contents": {"title": "Test proposal", "description": "d"},
         "vote": {
             "agree": {"count": hex(len(agree)), "list": [{"address": a} for a in agree]},
@@ -354,6 +355,20 @@ class TestGovVote(unittest.TestCase):
         self.assertEqual(self.run_vote(client, yes=True).exit_code, 1)
         self.assertEqual(client.sent, [])
 
+    def test_approved_proposal_accepts_remaining_votes_until_end_block(self):
+        proposal = make_proposal(no_vote=self.addresses("v1"), agree=self.addresses("v2", "v3"), status="0x4")
+        client = FakeClient(proposal)
+        cli = self.run_vote(client, interactive=True, id=None, vote=None,
+                            answers=[PROPOSAL_ID, "agree", ["v1", "v2", "v3"], True])
+        self.assertEqual(cli.exit_code, 0)
+        self.assertEqual([tx["from"] for tx in client.sent], self.addresses("v1"))
+
+    def test_approved_proposal_after_end_block_is_refused(self):
+        client = FakeClient(make_proposal(no_vote=self.addresses("v1"), status="0x4", end_block="0x9"))
+        for proposal_id in (PROPOSAL_ID, None):
+            self.assertEqual(self.run_vote(client, yes=True, id=proposal_id).exit_code, 1)
+        self.assertEqual(client.sent, [])
+
     def test_picker_offers_only_voting_proposals(self):
         offered = []
 
@@ -368,6 +383,36 @@ class TestGovVote(unittest.TestCase):
             import asyncio
             asyncio.run(cli.select_proposal(client))
         self.assertEqual(offered, [PROPOSAL_ID])
+
+    def run_apply(self, client: FakeClient, **kwargs) -> GovCLI:
+        return self.run_vote(client, **{"sub_command": "apply", "vote": None, **kwargs})
+
+    def test_apply_sends_one_transaction_from_voted_validator(self):
+        client = FakeClient(make_proposal(no_vote=self.addresses("v3"), agree=self.addresses("v1", "v2"), status="0x4"))
+        cli = self.run_apply(client, interactive=True, id=None, answers=[PROPOSAL_ID, "v2", True])
+        self.assertEqual(cli.exit_code, 0)
+        self.assertEqual([tx["from"] for tx in client.sent], self.addresses("v2"))
+        self.assertEqual(client.sent[0]["data"], {"method": "applyProposal", "params": {"id": PROPOSAL_ID}})
+
+    def test_apply_dry_run_and_decline_send_nothing(self):
+        client = FakeClient(make_proposal(no_vote=[], agree=self.addresses("v1"), status="0x4"))
+        self.assertEqual(self.run_apply(client, names="v1", dry_run=True).exit_code, 0)
+        self.assertEqual(self.run_apply(client, names="v1", interactive=True, answers=[False]).exit_code, 1)
+        self.assertEqual(client.sent, [])
+
+    def test_apply_refuses_unapproved_proposal_and_unusable_validator(self):
+        voted = self.addresses("v1", "v2")
+        for status, names in (("0x0", "v1"), ("0x1", "v1"), ("0x4", "v3"), ("0x4", "v1,v2"), ("0x4", None)):
+            with self.subTest(status=status, names=names):
+                client = FakeClient(make_proposal(no_vote=self.addresses("v3"), agree=voted, status=status))
+                self.assertEqual(self.run_apply(client, yes=True, names=names).exit_code, 1)
+                self.assertEqual(client.sent, [])
+
+    def test_apply_with_insufficient_balance_fails(self):
+        client = FakeClient(make_proposal(no_vote=[], agree=self.addresses("v1"), status="0x4"),
+                            balances={self.wallets["v1"].address: 1})
+        self.assertEqual(self.run_apply(client, yes=True, names="v1").exit_code, 1)
+        self.assertEqual(client.sent, [])
 
     def test_interactive_full_flow(self):
         client = FakeClient(make_proposal(no_vote=self.addresses("v1", "v2", "v3")))
