@@ -179,3 +179,5 @@ validators.yaml
 hx*_*.json
 *validators*.yaml
 !examples/governance/validators.example.yaml
+
+/proposal.yaml
