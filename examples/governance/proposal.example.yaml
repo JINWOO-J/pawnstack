@@ -1,0 +1,8 @@
+# pawns gov register --file 이 읽는 proposal 예시. 모든 값은 문자열(int는 0x hex).
+# 종류별 value 형식: https://github.com/icon-project/governance2
+title: Sample text proposal
+description: Sample text proposal
+value:
+  - name: text
+    value:
+      text: Write the content of the proposal here

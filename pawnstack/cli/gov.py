@@ -1,14 +1,16 @@
 """
 PawnStack ICON 거버넌스 도구
 
-네트워크 proposal 조회, 등록된 밸리데이터 키들로 voteProposal 일괄 투표, 가결된 proposal 적용(applyProposal)
+네트워크 proposal 조회, 새 proposal 등록(registerProposal), 등록된 밸리데이터 키들로 voteProposal 일괄 투표, 가결된 proposal 적용(applyProposal)
 """
 
 from argparse import ArgumentParser
 import asyncio
 import re
+import json
 import traceback
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from rich.table import Table
@@ -28,6 +30,15 @@ from pawnstack.blockchain.governance import (
 )
 from pawnstack.blockchain.icon_rpc import IconRpcClient, IconRpcError, TransactionWaitTimeout
 from pawnstack.blockchain.identity import IdentityCheck, check_identity, load_prep_directory
+from pawnstack.blockchain.proposal import (
+    PROPOSAL_REGISTRATION_FEE,
+    ProposalDraft,
+    ProposalFileError,
+    check_call_targets,
+    load_draft,
+    save_draft,
+)
+from pawnstack.blockchain.proposal_wizard import PROPOSAL_TYPES, ProposalWizard
 from pawnstack.blockchain.transaction import build_call_tx, recover_address, sign
 from pawnstack.blockchain.validators import (
     DEFAULT_VALIDATORS_PATH,
@@ -39,9 +50,10 @@ from pawnstack.blockchain.validators import (
 from pawnstack.cli.banner import generate_banner
 from pawnstack.cli.base import BlockchainBaseCLI
 from pawnstack.config.global_config import pawn
+from pawnstack.input import prompt
 from pawnstack.input.prompt import PromptUnavailableError, PromptValidationError, PromptWithArgument
 
-__description__ = 'ICON governance tool: list, vote on and apply network proposals with registered validator keys'
+__description__ = 'ICON governance tool: list, register, vote on and apply network proposals with registered validator keys'
 
 __epilog__ = (
     "List network proposals and cast voteProposal with several validator keys at once.\n\n"
@@ -68,13 +80,18 @@ __epilog__ = (
     "\tpawns gov vote --id 0x... --vote agree --names validator1,validator2\n\n"
     "  6. Apply an approved proposal (one validator that already voted sends applyProposal):\n"
     "\tpawns gov apply --id 0x... --names validator1 --dry-run\n"
-    "\tpawns gov apply --id 0x... --names validator1\n"
+    "\tpawns gov apply --id 0x... --names validator1\n\n"
+    "  7. Register a new proposal (main P-Rep only, burns 100 ICX):\n"
+    "\tpawns gov register\n"
+    "\tpawns gov register --file proposal.yaml --names validator1 --dry-run\n"
+    "\tpawns gov register --file proposal.yaml --print-value\n"
 )
 
 PROMPT_CATEGORY = 'gov'
 SUB_COMMAND_CHOICES = [
     {"name": "Vote a proposal", "value": "vote"},
     {"name": "Apply an approved proposal", "value": "apply"},
+    {"name": "Register a new proposal (burns 100 ICX)", "value": "register"},
     {"name": "List proposals", "value": "list"},
     {"name": "Show balances", "value": "balance"},
     {"name": "Show validators", "value": "validators"},
@@ -85,6 +102,8 @@ VOTE_CHOICES = [
 ]
 VOTE_METHOD = "voteProposal"
 APPLY_METHOD = "applyProposal"
+REGISTER_METHOD = "registerProposal"
+MAIN_PREP_GRADE = 0
 VOTED_STATUSES = (VoterStatus.AGREED, VoterStatus.DISAGREED)
 LOOP_PER_ICX = 10 ** 18
 DEFAULT_LIST_SIZE = MAX_PROPOSAL_PAGE_SIZE
@@ -114,7 +133,8 @@ class BalanceTarget:
 @dataclass
 class SendPlan:
     validator: Validator
-    status: VoterStatus
+    status: Optional[VoterStatus] = None
+    value: int = 0
     identity: Optional[IdentityCheck] = None
     balance: Optional[int] = None
     estimated_steps: Optional[int] = None
@@ -132,8 +152,8 @@ class GovCLI(BlockchainBaseCLI):
     """ICON 거버넌스 CLI"""
 
     def get_arguments(self, parser: ArgumentParser):
-        parser.add_argument('sub_command', nargs='?', choices=['vote', 'apply', 'list', 'balance', 'validators'],
-                            help='"vote": 투표, "apply": 가결된 proposal 적용, "list": proposal 목록, "balance": 잔액 조회, '
+        parser.add_argument('sub_command', nargs='?', choices=['vote', 'apply', 'register', 'list', 'balance', 'validators'],
+                            help='"vote": 투표, "apply": 가결된 proposal 적용, "register": 새 proposal 등록, "list": proposal 목록, "balance": 잔액 조회, '
                                  '"validators": 등록된 키의 투표 자격 확인. 생략하면 메뉴에서 고른다.')
         parser.add_argument('--network', choices=list(self.network_configs), default='mainnet',
                             help='네트워크 (default: mainnet)')
@@ -145,7 +165,13 @@ class GovCLI(BlockchainBaseCLI):
         parser.add_argument('--id', type=str, help='proposal ID (생략하면 투표·적용할 수 있는 proposal 목록에서 고른다)')
         parser.add_argument('--vote', choices=list(VOTE_VALUES), help='찬성(agree) / 반대(disagree)')
         parser.add_argument('--names', type=str, help='vote: 투표할 밸리데이터 이름들, 쉼표 구분 (생략하면 체크박스로 고른다) / '
-                                 'apply: 보낼 밸리데이터 이름 하나')
+                                 'apply/register: 보낼 밸리데이터 이름 하나')
+        parser.add_argument('--file', type=str, help='register: proposal YAML 파일 (생략하면 하나씩 물어본다)')
+        parser.add_argument('--type', choices=PROPOSAL_TYPES, help='register: proposal 종류 (--file 없을 때)')
+        parser.add_argument('--title', type=str, help='register: 제목')
+        parser.add_argument('--description', type=str, help='register: 설명')
+        parser.add_argument('--save', type=str, help='register: 만든 proposal을 저장할 YAML 경로')
+        parser.add_argument('--print-value', action='store_true', help='register: value만 만들어 보여주고 끝낸다 (키 불필요)')
         # default=None: 옵션이 없을 때와 False를 구분해야 확인 질문을 띄울 수 있다.
         parser.add_argument('-y', '--yes', action='store_true', default=None, help='전송 확인 질문 없이 보내기')
         parser.add_argument('--dry-run', action='store_true', help='점검·서명까지만 하고 보내지 않기')
@@ -318,13 +344,15 @@ class GovCLI(BlockchainBaseCLI):
             raise PromptValidationError(f"투표한 밸리데이터 이름 하나를 지정하세요: {name} (가능한 이름: {', '.join(voted)})")
         return voted[name]
 
-    def build_tx(self, validator: Validator, method: str, params: Dict[str, str], step_limit: Optional[int] = None):
+    def build_tx(self, validator: Validator, method: str, params: Dict[str, str], step_limit: Optional[int] = None,
+                 value: int = 0):
         return build_call_tx(
             from_address=validator.address,
             to=GOVERNANCE_ADDRESS,
             nid=self.get_network_id(),
             method=method,
             params=params,
+            value=hex(value),
             step_limit=hex(step_limit) if step_limit else None,
         )
 
@@ -363,7 +391,7 @@ class GovCLI(BlockchainBaseCLI):
                 table.add_column(column, overflow="fold")
         for plan in plans:
             row = [plan.validator.name, plan.validator.address, plan.identity.label if plan.identity else "-",
-                   plan.status.value, format_icx(plan.balance), format_icx(plan.fee)]
+                   plan.status.value if plan.status else "-", format_icx(plan.balance), format_icx(plan.fee)]
             if show_result:
                 row += [plan.result or "-", plan.tx_hash or "-"]
             else:
@@ -371,14 +399,15 @@ class GovCLI(BlockchainBaseCLI):
             table.add_row(*row)
         pawn.console.print(table)
 
-    def confirm_send(self, count: int, call_label: str, proposal: Proposal) -> bool:
+    def confirm_send(self, count: int, call_label: str, detail: str) -> bool:
         message = f"Send {count} {call_label} transaction(s) to {self.network_label}?"
-        return self.ask('yes', message, default=False, long_instruction=proposal.title).confirm()
+        return self.ask('yes', message, default=False, long_instruction=detail).confirm()
 
     async def send_plan(self, client: IconRpcClient, plan: SendPlan, method: str, params: Dict[str, str]):
         # 상태가 바뀌었을 수 있으니(앞선 표가 반영되면서) 보내기 직전에 다시 추정하고, 시각도 이때 찍는다.
-        estimated = await client.estimate_step(self.build_tx(plan.validator, method, params))
-        tx = self.build_tx(plan.validator, method, params, step_limit=self.step_limit_for(estimated))
+        estimated = await client.estimate_step(self.build_tx(plan.validator, method, params, value=plan.value))
+        tx = self.build_tx(plan.validator, method, params, step_limit=self.step_limit_for(estimated),
+                           value=plan.value)
         signed = sign(tx, plan.validator.wallet)
         if recover_address(signed) != plan.validator.address:
             raise RuntimeError("서명 검증 실패: 복원한 주소가 from과 다릅니다")
@@ -413,7 +442,7 @@ class GovCLI(BlockchainBaseCLI):
         if not any(plan.sendable for plan in plans):
             pawn.console.log("[yellow]보낼 투표가 없습니다 (모두 이미 투표했거나 지갑 확인·자격·잔액 문제)")
             return 0
-        return await self.confirm_and_send(client, proposal, plans, VOTE_METHOD, params, action=f"vote {vote}",
+        return await self.confirm_and_send(client, proposal.title, plans, VOTE_METHOD, params, action=f"vote {vote}",
                                            call_label=f"{VOTE_METHOD}({vote})", title="Vote result")
 
     async def run_apply(self, client: IconRpcClient) -> int:
@@ -429,14 +458,109 @@ class GovCLI(BlockchainBaseCLI):
         self.print_plans(plans, "apply", title=f"Apply plan - {self.network_label}")
         if not plans[0].sendable:
             raise PromptValidationError(f"{applier.name}: 적용할 수 없습니다 - {plans[0].problem}")
-        return await self.confirm_and_send(client, proposal, plans, APPLY_METHOD, params, action="apply",
+        return await self.confirm_and_send(client, proposal.title, plans, APPLY_METHOD, params, action="apply",
                                            call_label=APPLY_METHOD, title="Apply result")
 
-    async def confirm_and_send(self, client: IconRpcClient, proposal: Proposal, plans: List[SendPlan], method: str,
+    # ---- 등록 ----
+
+    async def build_draft(self, client: IconRpcClient) -> ProposalDraft:
+        path = getattr(self.args, 'file', None)
+        if path:
+            if getattr(self.args, 'type', None):
+                raise PromptValidationError("--type은 --file과 함께 쓸 수 없습니다")
+            draft = load_draft(path, getattr(self.args, 'title', None), getattr(self.args, 'description', None))
+        elif prompt.is_interactive():
+            draft = await ProposalWizard(self.ask, client).build()
+        else:
+            raise PromptUnavailableError("--file 값이 필요합니다 (터미널이 아니라 물어볼 수 없음)")
+        await check_call_targets(client, draft)
+        return draft
+
+    def print_draft(self, draft: ProposalDraft):
+        options = {"markup": False, "highlight": False, "soft_wrap": True}
+        pawn.console.print(f"\n title: {draft.title}\n description: {draft.description}\n", **options)
+        pawn.console.print(json.dumps(draft.items, indent=2, ensure_ascii=False), **options)
+        pawn.console.print("\nvalue:", **options)
+        pawn.console.print(draft.value_hex, **options)
+
+    def offer_save(self, draft: ProposalDraft):
+        path = getattr(self.args, 'save', None)
+        if not path and not getattr(self.args, 'file', None) and prompt.is_interactive():
+            path = self.ask('save', "Save as YAML? (path, empty to skip)",
+                            validate=lambda answer: not answer or not Path(answer).expanduser().exists(),
+                            invalid_message="이미 있는 파일입니다").text()
+        if path:
+            pawn.console.log(f"Saved {save_draft(draft, path)}")
+
+    async def select_proposer(self, client: IconRpcClient, validators: List[Validator]) -> Validator:
+        # governance는 Main P-Rep의 registerProposal만 받는다.
+        preps = await asyncio.gather(*(get_prep(client, v.address) for v in validators))
+        mains = {v.name: v for v, prep in zip(validators, preps)
+                 if prep and int(prep.get("grade", "-1"), 16) == MAIN_PREP_GRADE}
+        if not mains:
+            raise PromptValidationError("Main P-Rep 키가 없어 proposal을 등록할 수 없습니다")
+        choices = [{"name": f"{v.name}  ({v.address})", "value": v.name} for v in mains.values()]
+        name = self.ask('names', "Select the validator to register the proposal").select(choices=choices)
+        if name not in mains:
+            raise PromptValidationError(f"Main P-Rep 밸리데이터 이름 하나를 지정하세요: {name} (가능한 이름: {', '.join(mains)})")
+        return mains[name]
+
+    async def preflight_register(self, client: IconRpcClient, validator: Validator,
+                                 params: Dict[str, str]) -> SendPlan:
+        identity = (await self.validator_identities(client, [validator]))[0]
+        plan = SendPlan(validator=validator, identity=identity, value=PROPOSAL_REGISTRATION_FEE)
+        plan.balance = await client.get_balance(validator.address)
+        if not identity.ok:
+            plan.problem = f"지갑 확인 실패: {identity.detail}"
+        elif plan.balance < plan.value:
+            plan.problem = f"잔액 부족 (등록비 {format_icx(plan.value)} ICX)"
+        else:
+            try:
+                tx = self.build_tx(validator, REGISTER_METHOD, params, value=plan.value)
+                plan.estimated_steps = await client.estimate_step(tx)
+                plan.fee = self.step_limit_for(plan.estimated_steps) * await client.get_step_price()
+                if plan.balance < plan.value + plan.fee:
+                    plan.problem = f"잔액 부족 (필요 {format_icx(plan.value + plan.fee)} ICX)"
+            except IconRpcError as e:
+                plan.problem = f"estimate 실패: {e.message}"
+        return plan
+
+    async def run_register(self, client: IconRpcClient) -> int:
+        print_only = getattr(self.args, 'print_value', False)
+        validators = [] if print_only else self.load_validators()
+        draft = await self.build_draft(client)
+        if print_only:
+            self.print_draft(draft)
+            self.offer_save(draft)
+            return 0
+
+        proposer = await self.select_proposer(client, validators)
+        plan = await self.preflight_register(client, proposer, draft.params)
+        self.print_plans([plan], "register", title=f"Register plan - {self.network_label}")
+        self.print_draft(draft)
+        self.offer_save(draft)
+        max_fee = f", 수수료 최대 {format_icx(plan.fee)} ICX" if plan.fee is not None else ""
+        pawn.console.print(f"\n[bold yellow]등록비 {format_icx(PROPOSAL_REGISTRATION_FEE)} ICX 소각 (환불 없음)"
+                           f"{max_fee}[/bold yellow]")
+        if not plan.sendable:
+            raise PromptValidationError(f"{proposer.name}: 등록할 수 없습니다 - {plan.problem}")
+
+        burn = f"{format_icx(PROPOSAL_REGISTRATION_FEE)} ICX will be burned (no refund)"
+        code = await self.confirm_and_send(client, f"{draft.title} - {burn}", [plan], REGISTER_METHOD, draft.params,
+                                           action="register", call_label=REGISTER_METHOD, title="Register result")
+        if plan.tx_hash:
+            network = getattr(self.args, 'network', 'mainnet')
+            message = (f"Proposal ID: {plan.tx_hash}\nVote: pawns gov vote --network {network} --id {plan.tx_hash}"
+                       if code == 0 else
+                       f"txHash: {plan.tx_hash}\n다시 보내기 전에 결과를 확인하세요 (중복 전송 시 100 ICX가 또 소각될 수 있음)")
+            pawn.console.print(message, markup=False, highlight=False, soft_wrap=True)
+        return code
+
+    async def confirm_and_send(self, client: IconRpcClient, detail: str, plans: List[SendPlan], method: str,
                                params: Dict[str, str], action: str, call_label: str, title: str) -> int:
         sendable = [plan for plan in plans if plan.sendable]
         dry_run = getattr(self.args, 'dry_run', False)
-        if not dry_run and not self.confirm_send(len(sendable), call_label, proposal):
+        if not dry_run and not self.confirm_send(len(sendable), call_label, detail):
             self.log_warning("전송을 취소했습니다. 아무것도 보내지 않았습니다.")
             return 1
 
@@ -481,10 +605,12 @@ class GovCLI(BlockchainBaseCLI):
                 return await self.run_balance(client)
             if sub_command == 'validators':
                 return await self.run_validators(client)
+            if sub_command == 'register':
+                return await self.run_register(client)
             if sub_command == 'apply':
                 return await self.run_apply(client)
             return await self.run_vote(client)
-        except (ValidatorsFileError, PromptUnavailableError, PromptValidationError, IconRpcError) as e:
+        except (ValidatorsFileError, ProposalFileError, PromptUnavailableError, PromptValidationError, IconRpcError) as e:
             # 키가 담긴 지역 변수가 디버그 traceback(show_locals)에 찍히지 않도록 여기서 끝낸다.
             self.log_error(str(e))
             return 1

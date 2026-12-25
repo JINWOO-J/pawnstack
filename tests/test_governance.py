@@ -9,6 +9,13 @@ from unittest.mock import patch
 from pawnstack.blockchain import load_wallet_key
 from pawnstack.blockchain.governance import GOVERNANCE_ADDRESS, Proposal, VoterStatus
 from pawnstack.blockchain.icon_rpc import IconRpcClient, IconRpcError, TransactionWaitTimeout, to_debug_url
+from pawnstack.blockchain.proposal import (
+    PROPOSAL_REGISTRATION_FEE,
+    ProposalDraft,
+    ProposalFileError,
+    load_draft,
+    save_draft,
+)
 from pawnstack.blockchain.transaction import build_call_tx, recover_address, serialize, sign, tx_hash
 from pawnstack.blockchain.validators import ValidatorsFileError, load_validators
 from pawnstack.cli.gov import GovCLI
@@ -421,6 +428,205 @@ class TestGovVote(unittest.TestCase):
         self.assertEqual(cli.exit_code, 0)
         self.assertEqual([tx["from"] for tx in client.sent], self.addresses("v1", "v3"))
         self.assertTrue(all(tx["data"]["params"]["vote"] == "0x0" for tx in client.sent))
+
+
+# 메인넷 tx 0x05c2d10c…의 registerProposal value (바이트 단위 일치 확인용).
+UNBLOCK_VALUE = (
+    "0x5b7b226e616d65223a202263616c6c222c202276616c7565223a207b22746f223a20226378303030303030303030303030303030"
+    "30303030303030303030303030303030303030303030303030222c20226d6574686f64223a2022756e626c6f636b4163636f756e74"
+    "222c2022706172616d73223a205b7b2274797065223a202241646472657373222c202276616c7565223a20226878383365303264"
+    "33313334316336323539386230303165313937366633303730626631656534613766227d5d7d7d5d"
+)
+BLOCKED = "hx83e02d31341c62598b001e1976f3070bf1ee4a7f"
+CHAIN = "cx" + "0" * 40
+
+
+def unblock_item(method: str = "unblockAccount"):
+    return {"name": "call", "value": {"to": CHAIN, "method": method,
+                                      "params": [{"type": "Address", "value": BLOCKED}]}}
+
+
+class TestProposalDraft(unittest.TestCase):
+    def test_value_matches_mainnet_bytes(self):
+        self.assertEqual(ProposalDraft("t", "d", [unblock_item()]).value_hex, UNBLOCK_VALUE)
+
+    def test_save_and_load_keep_strings_and_never_overwrite(self):
+        draft = ProposalDraft("제목", "d", [{"name": "revision", "value": {"revision": "0x1e"}}])
+        with TemporaryDirectory() as tmp:
+            path = save_draft(draft, Path(tmp) / "p.yaml")
+            self.assertEqual(load_draft(path), draft)
+            with self.assertRaises(ProposalFileError):
+                save_draft(draft, path)
+
+    def test_rejects_malformed_items(self):
+        for items in ([], [{"name": "text"}], [{"name": "call", "value": {"to": CHAIN}}]):
+            with self.subTest(items=items), self.assertRaises(ProposalFileError):
+                ProposalDraft("t", "d", items)
+
+
+class RegisterClient(FakeClient):
+    grade = "0x0"
+
+    async def request(self, method, params=None):
+        return [{"type": "function", "name": "unblockAccount", "inputs": [{"name": "address", "type": "Address"}]}]
+
+    async def call(self, to, method, params=None):
+        if method == "getRevision":
+            return "0x1d"
+        result = await super().call(to, method, params)
+        return {**result, "grade": self.grade} if method == "getPRep" else result
+
+
+class TestGovRegister(unittest.TestCase):
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.path = Path(self.tmp.name) / "validators.yaml"
+        self.path.write_text(f'validators:\n  - name: v1\n    private_key: "{KEY_A}"\n')
+        os.chmod(self.path, OWNER_ONLY)
+        self.wallet = load_wallet_key(KEY_A)
+        self.file = save_draft(ProposalDraft("Unblock", "Unblock", [unblock_item()]), Path(self.tmp.name) / "p.yaml")
+        self.banner = patch.object(GovCLI, "print_banner")
+        self.banner.start()
+
+    def tearDown(self):
+        self.banner.stop()
+        self.tmp.cleanup()
+
+    def client(self, **kwargs) -> RegisterClient:
+        kwargs.setdefault("balances", {self.wallet.address: 2 * PROPOSAL_REGISTRATION_FEE})
+        return RegisterClient(make_proposal(no_vote=[self.wallet.address]), **kwargs)
+
+    def run_register(self, client, interactive: bool = False, answers=(), **kwargs) -> int:
+        args = dict(sub_command="register", network="mainnet", rpc_url=None, validators=str(self.path),
+                    file=str(self.file), type=None, title=None, description=None, save=None, print_value=False,
+                    names="v1", yes=None, dry_run=False, step_margin=20, wait_timeout=1.0, debug=False)
+        args.update(kwargs)
+        queue = list(answers)
+        with patch.object(GovCLI, "make_client", return_value=client), \
+                patch("pawnstack.input.prompt.is_interactive", return_value=interactive), \
+                patch.object(PromptWithArgument, "_ask", lambda prompt, kind, **options: queue.pop(0)):
+            code = GovCLI(Namespace(**args)).run()
+        self.assertEqual(queue, [], "unanswered prompts")
+        return code
+
+    def test_sends_fee_and_value_from_file(self):
+        client = self.client()
+        self.assertEqual(self.run_register(client, yes=True), 0)
+        tx = client.sent[0]
+        self.assertEqual(int(tx["value"], 16), PROPOSAL_REGISTRATION_FEE)
+        self.assertEqual(tx["data"], {"method": "registerProposal",
+                                      "params": {"title": "Unblock", "description": "Unblock", "value": UNBLOCK_VALUE}})
+        self.assertEqual(recover_address(tx), self.wallet.address)
+
+    def test_sends_nothing_without_confirmation_or_on_dry_run(self):
+        client = self.client()
+        self.assertEqual(self.run_register(client), 1)
+        self.assertEqual(self.run_register(client, interactive=True, answers=[False]), 1)
+        self.assertEqual(self.run_register(client, dry_run=True), 0)
+        self.assertEqual(client.sent, [])
+
+    def test_refuses_unknown_method_low_balance_and_non_prep(self):
+        bad = save_draft(ProposalDraft("t", "d", [unblock_item("nope")]), Path(self.tmp.name) / "bad.yaml")
+        cases = (
+            (self.client(), {"file": str(bad)}),
+            (self.client(balances={self.wallet.address: PROPOSAL_REGISTRATION_FEE}), {}),
+            (self.client(preps={}), {}),
+        )
+        for client, options in cases:
+            with self.subTest(options=options):
+                self.assertEqual(self.run_register(client, yes=True, **options), 1)
+                self.assertEqual(client.sent, [])
+
+    def test_refuses_wrong_params_and_sub_prep(self):
+        address = {"type": "Address", "value": BLOCKED}
+        for params in ([], [{"type": "str", "value": "x"}], [address, address]):
+            item = unblock_item()
+            item["value"]["params"] = params
+            path = Path(self.tmp.name) / f"p{len(params)}{params[:1] and params[0]['type']}.yaml"
+            client = self.client()
+            with self.subTest(params=params):
+                save_draft(ProposalDraft("t", "d", [item]), path)
+                self.assertEqual(self.run_register(client, yes=True, file=str(path)), 1)
+                self.assertEqual(client.sent, [])
+        client = self.client()
+        client.grade = "0x1"
+        self.assertEqual(self.run_register(client, yes=True), 1)
+        self.assertEqual(client.sent, [])
+
+    def test_interactive_wizard_builds_call_and_saves(self):
+        client = self.client()
+        saved = Path(self.tmp.name) / "saved.yaml"
+        answers = ["call", "Unblock", "Unblock", CHAIN, "unblockAccount", BLOCKED, False, "v1", str(saved), True]
+        code = self.run_register(client, interactive=True, answers=answers, file=None, names=None)
+        self.assertEqual(code, 0)
+        self.assertEqual(client.sent[0]["data"]["params"]["value"], UNBLOCK_VALUE)
+        self.assertEqual(load_draft(saved).value_hex, UNBLOCK_VALUE)
+
+    def test_print_value_needs_no_keys(self):
+        client = self.client()
+        answers = ["revision", "R30", "R30", "30", False, ""]
+        code = self.run_register(client, interactive=True, answers=answers, file=None, print_value=True,
+                                 validators=str(Path(self.tmp.name) / "none.yaml"))
+        self.assertEqual((code, client.sent), (0, []))
+
+    def test_non_interactive_requires_file(self):
+        self.assertEqual(self.run_register(self.client(), file=None), 1)
+
+
+class TestProposalWizard(unittest.TestCase):
+    def run_wizard(self, method: str, spec, answers):
+        from pawnstack.blockchain.proposal_wizard import ProposalWizard
+
+        def ask(argument, message, **options):
+            return PromptWithArgument(Namespace(), argument, message, **options)
+
+        def answer(prompt, kind, **options):
+            value = queue.pop(0)
+            validate = prompt.options.get("validate")
+            if validate:
+                self.assertTrue(validate(value), value)
+            return value
+
+        queue = list(answers)
+        client = RegisterClient(make_proposal(no_vote=[]))
+
+        async def get_api(method_name, params=None):
+            return [{"type": "function", "name": method, "inputs": spec}]
+
+        client.request = get_api
+        with patch("pawnstack.input.prompt.is_interactive", return_value=True), \
+                patch.object(PromptWithArgument, "_ask", answer):
+            import asyncio
+            wizard = ProposalWizard(ask, client)
+            item_type = "call" if spec is not None else method
+            item = asyncio.run(wizard.build_item(item_type, "d"))
+        self.assertEqual(queue, [])
+        return item["value"]
+
+    def test_call_params_are_converted_by_type(self):
+        fields = [{"name": "address", "type": "Address"}]
+        spec = [{"name": "yn", "type": "bool"}, {"name": "ids", "type": "[]int"},
+                {"name": "who", "type": "[]struct", "fields": fields},
+                {"name": "n", "type": "int"}, {"name": "memo", "type": "str", "default": None}]
+        value = self.run_wizard("m", spec, [CHAIN, "m", "0x1", "1, 2", f'[{{"address": "{BLOCKED}"}}]', "10", ""])
+        self.assertEqual(value["params"], [
+            {"type": "bool", "value": "0x1"},
+            {"type": "[]int", "value": ["0x1", "0x2"]},
+            {"type": "[]struct", "value": [{"address": BLOCKED}], "fields": {"address": "Address"}},
+            {"type": "int", "value": "0xa"},
+        ])
+
+    def test_step_price_and_text(self):
+        self.assertEqual(self.run_wizard("stepPrice", None, [str(STEP_PRICE)]), {"stepPrice": hex(STEP_PRICE)})
+        self.assertEqual(self.run_wizard("text", None, ["hello"]), {"text": "hello"})
+
+    def test_input_validators_reject_bad_values(self):
+        from pawnstack.blockchain.proposal_wizard import is_scalar, is_struct_json
+
+        for type_name, text in (("int", "x"), ("Address", "hx1"), ("bytes", "0x1")):
+            self.assertFalse(is_scalar(type_name, text))
+        self.assertFalse(is_struct_json("struct", "[]"))
+        self.assertFalse(is_struct_json("[]struct", "{"))
 
 
 class FakeHttp:
